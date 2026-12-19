@@ -401,6 +401,11 @@ class BodhiStudioIDE(QMainWindow):
         chat_act.triggered.connect(lambda: self.agent_panel.reset_chat())
         bodhi_menu.addAction(chat_act)
 
+        help_menu = menubar.addMenu("&Help")
+        about_act = QAction("About Bodhi Studio...", self)
+        about_act.triggered.connect(self._show_about_dialog)
+        help_menu.addAction(about_act)
+
     def _setup_layout(self):
         root_widget = QWidget()
         root_hbox = QHBoxLayout(root_widget)
@@ -1151,6 +1156,67 @@ class BodhiStudioIDE(QMainWindow):
             self.status_bar.showMessage(f"  Saved {self.active_file_path.name}", 2500)
         except Exception as exc:
             QMessageBox.critical(self, "Save Failed", str(exc))
+
+    def _show_about_dialog(self):
+        import webbrowser
+
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QDialog, QPlainTextEdit
+
+        candidates: list[Path] = []
+        if getattr(sys, "frozen", False):
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                candidates.append(Path(meipass))
+            candidates.append(Path(sys.executable).resolve().parent)
+        candidates.append(Path(__file__).resolve().parent.parent)
+        license_path = next((p / "LICENSE" for p in candidates if (p / "LICENSE").is_file()), None)
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("About Bodhi Studio")
+        msg.setIcon(QMessageBox.Information)
+        msg.setTextFormat(Qt.RichText)
+        msg.setText(
+            "<p><b>Bodhi Studio</b><br>"
+            "Local-first Windows desktop IDE and BYOK AI workbench.</p>"
+            "<p>Copyright &copy; 2026 bharathkr1991</p>"
+            "<p>This program is free software: you can redistribute it and/or modify it "
+            "under the terms of the <b>GNU General Public License v3.0 or later "
+            "(GPL-3.0-or-later)</b> as published by the Free Software Foundation.</p>"
+            "<p>This program comes with <b>ABSOLUTELY NO WARRANTY</b>; see Sections 15 "
+            "and 16 of the GPLv3 for details.</p>"
+            "<p>Source: https://github.com/bharathkr1991/BodhiStudio</p>"
+        )
+        btn_license = msg.addButton("View LICENSE", QMessageBox.ActionRole)
+        btn_repo = msg.addButton("GitHub Repository", QMessageBox.ActionRole)
+        msg.addButton(QMessageBox.Close)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_license:
+            if license_path is not None:
+                try:
+                    license_text = license_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    webbrowser.open("https://www.gnu.org/licenses/gpl-3.0.html")
+                else:
+                    dlg = QDialog(self)
+                    dlg.setWindowTitle("GNU General Public License v3.0 (LICENSE)")
+                    dlg.resize(700, 520)
+                    lay = QVBoxLayout(dlg)
+                    viewer = QPlainTextEdit(dlg)
+                    viewer.setReadOnly(True)
+                    viewer.setFont(QFont("Consolas", 9))
+                    viewer.setPlainText(license_text)
+                    lay.addWidget(viewer)
+                    close_btn = QPushButton("Close", dlg)
+                    close_btn.clicked.connect(dlg.accept)
+                    lay.addWidget(close_btn, alignment=Qt.AlignRight)
+                    dlg.exec()
+            else:
+                webbrowser.open("https://www.gnu.org/licenses/gpl-3.0.html")
+        elif clicked == btn_repo:
+            webbrowser.open("https://github.com/bharathkr1991/BodhiStudio")
 
     def closeEvent(self, event):
         if self._has_dirty_tabs():
