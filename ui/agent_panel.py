@@ -107,6 +107,32 @@ _RISKY_CMD_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         re.IGNORECASE,
     )),
 )
+
+# Risky patterns highlighted for run_python_script and Python register_custom_tool scripts
+_RISKY_PYTHON_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("Spawns subprocess or shell command", re.compile(
+        r"\b(subprocess|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|os\.startfile|pty\.spawn)\b",
+        re.IGNORECASE,
+    )),
+    ("Deletes files or directories", re.compile(
+        r"(\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.unlink\s*\(|\.rmdir\s*\()",
+    )),
+    ("Makes network or socket connections", re.compile(
+        r"\b(urllib|requests|httpx|aiohttp|socket|http\.client|ftplib|smtplib|paramiko|webbrowser)\b",
+    )),
+    ("Dynamic code execution or native/registry access", re.compile(
+        r"(\beval\s*\(|\bexec\s*\(|(?<!\.)\bcompile\s*\(|__import__\s*\(|\bctypes\b|\bwinreg\b|\bpickle\.loads?\b)",
+    )),
+    ("References credential or system directories", re.compile(
+        r"(\.ssh|\.aws|\.bodhi_studio|settings\.json|secrets\.dpapi|users\.dat|users\.salt|system32|%userprofile%)",
+        re.IGNORECASE,
+    )),
+    ("Reads sensitive environment variables", re.compile(
+        r"\b(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|BEARER_TOKEN|AWS_SECRET|GEMINI_API|OPENAI_API|PASSWORD)\b",
+        re.IGNORECASE,
+    )),
+)
+
 _RISKY_WRITE_EXTS = {".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta", ".sh", ".exe", ".dll", ".msi"}
 _SECRET_QUERY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}|ABSK[0-9A-Za-z+/=_\-]{20,}|AKIA[0-9A-Z]{16})")
 
@@ -239,6 +265,11 @@ def _detect_approval_risks(tool_name: str, args_json: str) -> list[str]:
         for label, pat in _RISKY_CMD_PATTERNS:
             if pat.search(cmd):
                 risks.append(label)
+    elif tool_name == "run_python_script":
+        code = str(args.get("code", ""))
+        for label, pat in _RISKY_PYTHON_PATTERNS:
+            if pat.search(code):
+                risks.append(label)
     elif tool_name in ("write_file", "patch_file"):
         rel = str(args.get("relative_path", "")).strip()
         p = Path(rel)
@@ -251,6 +282,12 @@ def _detect_approval_risks(tool_name: str, args_json: str) -> list[str]:
             risks.append(f"Targets sensitive dotfile ({p.name})")
     elif tool_name == "register_custom_tool":
         risks.append("Registers executable custom script in .bodhi/tools/")
+        runtime = str(args.get("runtime", "python")).strip().lower()
+        code = str(args.get("script_code", ""))
+        patterns = _RISKY_CMD_PATTERNS if runtime == "powershell" else _RISKY_PYTHON_PATTERNS
+        for label, pat in patterns:
+            if pat.search(code):
+                risks.append(label)
     elif tool_name in ("web_search", "map_search"):
         q = str(args.get("query", ""))
         if _SECRET_QUERY_RE.search(q):
@@ -263,6 +300,51 @@ def _detect_approval_risks(tool_name: str, args_json: str) -> list[str]:
         risks.append(f"Custom/dynamic tool execution: {tool_name}")
 
     return risks
+
+
+def _format_approval_payload(tool_name: str, args_json: str) -> str:
+    """Formats script bodies with real newlines and indentation instead of escaped JSON strings."""
+    try:
+        args = json.loads(args_json) if args_json else {}
+    except (json.JSONDecodeError, TypeError):
+        return args_json
+    if not isinstance(args, dict):
+        return args_json
+
+    if tool_name == "run_python_script" and isinstance(args.get("code"), str):
+        purpose = str(args.get("purpose") or "(unspecified)")
+        cli_args = args.get("args")
+        timeout = args.get("timeout_seconds", 60)
+        lines = [
+            f"Purpose: {purpose}",
+            f"Args: {json.dumps(cli_args)}" if cli_args else "Args: (none)",
+            f"Timeout: {timeout}s",
+            "",
+            "--- Python Code ---",
+            args["code"],
+        ]
+        return "\n".join(lines)
+
+    if tool_name == "register_custom_tool" and isinstance(args.get("script_code"), str):
+        t_name = str(args.get("tool_name") or "(unspecified)")
+        runtime = str(args.get("runtime") or "python")
+        desc = str(args.get("description") or "")
+        schema = args.get("input_schema")
+        lines = [
+            f"Tool Name: {t_name}",
+            f"Runtime: {runtime}",
+            f"Description: {desc}",
+        ]
+        if schema is not None:
+            lines.append(f"Input Schema: {json.dumps(schema, indent=2)}")
+        lines.extend([
+            "",
+            f"--- Script Code ({runtime}) ---",
+            args["script_code"],
+        ])
+        return "\n".join(lines)
+
+    return args_json
 
 
 def _autolink_bare_urls(text: str) -> str:
@@ -700,7 +782,7 @@ class AgentSessionPanel(QWidget):
         self.autopilot_chk = QCheckBox("Autopilot")
         self.autopilot_chk.setChecked(False)
         self.autopilot_chk.setToolTip(
-            "When OFF (Supervised): asks for your approval before modifying files, running commands, or searching the web.\n"
+            "When OFF (Supervised): asks for your approval before modifying files, running commands/scripts, or searching the web.\n"
             "When ON (Autopilot): executes tool actions automatically."
         )
         self.autopilot_chk.toggled.connect(self._on_autopilot_toggled)
@@ -788,7 +870,7 @@ class AgentSessionPanel(QWidget):
         self.approval_details = QPlainTextEdit()
         self.approval_details.setReadOnly(True)
         self.approval_details.setMinimumHeight(80)
-        self.approval_details.setMaximumHeight(170)
+        self.approval_details.setMaximumHeight(200)
         self.approval_details.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.approval_details.setStyleSheet(
             "QPlainTextEdit { background-color: #1b1b1d; color: #e0e0e0; "
@@ -934,16 +1016,16 @@ class AgentSessionPanel(QWidget):
             if is_trusted:
                 title = "Enable Autopilot?"
                 body = (
-                    "Autopilot allows Bodhi to modify files, run terminal commands, create documents, "
-                    "and search the web WITHOUT asking for your approval.\n\n"
+                    "Autopilot allows Bodhi to modify files, run terminal commands/Python scripts, "
+                    "create documents, and search the web WITHOUT asking for your approval.\n\n"
                     "Only enable this when you trust the prompts and content you are working with."
                 )
             else:
                 title = "Enable Autopilot in Restricted Workspace?"
                 body = (
                     "WARNING: This workspace is NOT trusted.\n\n"
-                    "Enabling Autopilot lets the AI automatically run terminal commands, edit files, "
-                    "and send web searches without manual review.\n\n"
+                    "Enabling Autopilot lets the AI automatically run terminal commands, execute "
+                    "Python scripts, edit files, and send web searches without manual review.\n\n"
                     "Are you sure you want to enable Autopilot?"
                 )
 
@@ -977,6 +1059,7 @@ class AgentSessionPanel(QWidget):
     def _on_approval_requested(self, tool_name: str, args_json: str) -> None:
         safe_payload = redact_secrets(args_json or "{}", self.session.settings)
         risks = _detect_approval_risks(tool_name, safe_payload)
+        display_payload = _format_approval_payload(tool_name, safe_payload)
 
         self.approval_title.setText(f"Approve tool '{tool_name}'?")
         if risks:
@@ -986,9 +1069,9 @@ class AgentSessionPanel(QWidget):
             self.approval_risk_lbl.setVisible(False)
 
         self.approval_size_lbl.setText(
-            f"Full payload ({len(safe_payload):,} chars) — scroll below to inspect everything before approving."
+            f"Full payload ({len(display_payload):,} chars) — scroll below to inspect everything before approving."
         )
-        self.approval_details.setPlainText(safe_payload)
+        self.approval_details.setPlainText(display_payload)
         self.approval_details.verticalScrollBar().setValue(0)
         self.approval_frame.setVisible(True)
         if risks:
@@ -1132,7 +1215,7 @@ class AgentSessionPanel(QWidget):
         if not t["expanded"]:
             return header + "</div>"
 
-        safe_in = html.escape(t["input_json"] or "{}")
+        safe_in = html.escape(_format_approval_payload(t["name"], t["input_json"] or "{}"))
         raw_out = t["output_text"] or "(no output)"
         if len(raw_out) > 4000:
             raw_out = raw_out[:4000] + "\n... [truncated for display]"
@@ -1236,7 +1319,7 @@ class AgentSessionPanel(QWidget):
             "<div style='color:#9cdcfe; margin-bottom:10px;'>"
             "<b>Bodhi Session Initialized</b><br>"
             "<span style='color:#858585;'>Toggle <b>Autopilot</b> for hands-free execution or leave it unchecked "
-            "to approve commands/edits/web searches. Paste images with <b>Ctrl+V</b> and click any <b>▶ ⚙</b> row "
+            "to approve commands/edits/scripts/web searches. Paste images with <b>Ctrl+V</b> and click any <b>▶ ⚙</b> row "
             "to inspect inputs & outputs.</span>"
             "</div>"
         )

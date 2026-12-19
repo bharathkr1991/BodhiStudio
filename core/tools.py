@@ -47,6 +47,7 @@ APPROVAL_REQUIRED_TOOLS = {
     "write_file",
     "patch_file",
     "run_terminal_command",
+    "run_python_script",
     "register_custom_tool",
     "web_search",
     "map_search",
@@ -76,6 +77,7 @@ BUILTIN_TOOL_NAMES = {
     "write_file",
     "patch_file",
     "run_terminal_command",
+    "run_python_script",
     "web_search",
     "map_search",
     "create_excel_workbook",
@@ -140,6 +142,13 @@ _MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024   # 2 MB per-file scan limit
 _MAX_SEARCH_FILES = 5000
 _MAX_SEARCH_SECONDS = 10.0
 _MAX_REGEX_LEN = 128
+
+_MAX_READ_FILE_CHARS = 30_000
+_MAX_READ_FULL_SCAN_BYTES = 20 * 1024 * 1024
+_MAX_SLICED_READ_LINES = 250
+_MAX_PYTHON_SCRIPT_BYTES = 200_000
+_MAX_PYTHON_SCRIPT_ARGS = 20
+_MAX_PYTHON_ARG_LEN = 2000
 
 # Simple static detectors for common catastrophic backtracking patterns
 _REDOS_PATTERNS = (
@@ -297,6 +306,15 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _format_file_size(num_bytes: int) -> str:
+    """Formats byte counts compactly for directory listings and read-file hints."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
 def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -560,6 +578,34 @@ class WorkspaceToolkit:
             return True
         return False
 
+    def preview_file(self, rel_path: str, max_lines: int = 20) -> str:
+        """Returns lightweight file metadata plus the first lines (used by the token guard)."""
+        target = self.safe_resolve(rel_path)
+        if not target or not target.is_file():
+            return f"File not found: {rel_path}"
+        try:
+            size_bytes = target.stat().st_size
+            head_lines: list[str] = []
+            total_lines = 0
+            count_all_lines = size_bytes <= _MAX_READ_FULL_SCAN_BYTES
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    total_lines += 1
+                    if total_lines <= max_lines:
+                        head_lines.append(line)
+                    elif not count_all_lines:
+                        break
+            preview_body = "".join(head_lines)[:2500]
+            line_info = f"{total_lines} lines" if count_all_lines else "large file (line count skipped)"
+            shown = min(total_lines, max_lines)
+            header = (
+                f"[File metadata: {rel_path} | {_format_file_size(size_bytes)} | "
+                f"{line_info} | showing first {shown} lines]\n"
+            )
+            return header + _wrap_untrusted(rel_path, preview_body)
+        except OSError as exc:
+            return f"Could not inspect {rel_path}: {exc}"
+
     def load_project_rules(self) -> str:
         if not self._trusted:
             return (
@@ -822,7 +868,7 @@ class WorkspaceToolkit:
             {
                 "toolSpec": {
                     "name": "list_directory",
-                    "description": "List files and subdirectories inside a relative workspace folder.",
+                    "description": "List files (with byte/KB sizes) and subdirectories inside a relative workspace folder.",
                     "inputSchema": {
                         "json": {
                             "type": "object",
@@ -841,11 +887,26 @@ class WorkspaceToolkit:
             {
                 "toolSpec": {
                     "name": "read_file",
-                    "description": "Read the full contents of a file in the workspace.",
+                    "description": (
+                        "Read a workspace file (full text up to 30,000 chars, or a specific line range via "
+                        "start_line/end_line). For bulk/repetitive operations across 4+ files (e.g., adding "
+                        "headers or auditing all .py files), prefer run_python_script instead of calling "
+                        "read_file on every file."
+                    ),
                     "inputSchema": {
                         "json": {
                             "type": "object",
-                            "properties": {"relative_path": {"type": "string"}},
+                            "properties": {
+                                "relative_path": {"type": "string"},
+                                "start_line": {
+                                    "type": "integer",
+                                    "description": "Optional 1-based starting line number for targeted reads.",
+                                },
+                                "end_line": {
+                                    "type": "integer",
+                                    "description": "Optional 1-based inclusive ending line number (max 250 lines per sliced read).",
+                                },
+                            },
                             "required": ["relative_path"],
                         }
                     },
@@ -876,7 +937,11 @@ class WorkspaceToolkit:
             {
                 "toolSpec": {
                     "name": "write_file",
-                    "description": "Create a new file or overwrite an existing file with complete content.",
+                    "description": (
+                        "Create a new file or overwrite an existing file with complete content. "
+                        "Never overwrite a large file after a [TRUNCATED] read_file output; use "
+                        "patch_file or run_python_script instead."
+                    ),
                     "inputSchema": {
                         "json": {
                             "type": "object",
@@ -918,6 +983,49 @@ class WorkspaceToolkit:
                             "type": "object",
                             "properties": {"command": {"type": "string"}},
                             "required": ["command"],
+                        }
+                    },
+                }
+            },
+            {
+                "toolSpec": {
+                    "name": "run_python_script",
+                    "description": (
+                        "Execute a temporary self-contained Python 3 script inside the workspace root "
+                        "(no stray files left in the repo, UTF-8 enabled, requires user approval when Autopilot is off). "
+                        "PREFER this tool for bulk, repetitive, or programmatic tasks across multiple files "
+                        "(e.g., checking/adding header comments across all .py files, bulk refactors, repo-wide audits, "
+                        "counting/extracting metrics, AST/regex transforms) instead of reading and rewriting every file "
+                        "through LLM context. Print only a concise summary (updated/skipped/errors). "
+                        "Do NOT use this for simple single-file reads, explanations, or small targeted patches."
+                    ),
+                    "inputSchema": {
+                        "json": {
+                            "type": "object",
+                            "properties": {
+                                "purpose": {
+                                    "type": "string",
+                                    "description": "Short 1-line summary of what this script does (shown in approval banner).",
+                                },
+                                "code": {
+                                    "type": "string",
+                                    "description": (
+                                        "Complete Python 3 script source. Runs with cwd=workspace root "
+                                        "(also available via os.environ['BODHI_WORKSPACE']) and UTF-8 encoding. "
+                                        "Skip .git, __pycache__, .venv, venv, node_modules, .bodhi, and be idempotent."
+                                    ),
+                                },
+                                "args": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional CLI arguments passed to sys.argv[1:].",
+                                },
+                                "timeout_seconds": {
+                                    "type": "integer",
+                                    "description": "Execution timeout in seconds (5-180, default 60).",
+                                },
+                            },
+                            "required": ["purpose", "code"],
                         }
                     },
                 }
@@ -1345,9 +1453,11 @@ class WorkspaceToolkit:
                 "toolSpec": {
                     "name": "register_custom_tool",
                     "description": (
-                        "Create and register a reusable Python or PowerShell tool in `.bodhi/tools/<tool_name>/` "
-                        "(trusted workspaces only) so you can invoke it directly as a native tool. "
-                        "Scripts receive JSON arguments via the BODHI_TOOL_INPUT environment variable (and argv[1])."
+                        "Create and register a REUSABLE/PERSISTENT Python or PowerShell tool in "
+                        "`.bodhi/tools/<tool_name>/` (trusted workspaces only) when the user wants a repeatable "
+                        "tool to invoke again later. For one-off bulk operations, prefer `run_python_script` so "
+                        "you do not leave permanent tool files behind. Scripts receive JSON arguments via the "
+                        "BODHI_TOOL_INPUT environment variable (and argv[1])."
                     ),
                     "inputSchema": {
                         "json": {
@@ -1386,6 +1496,12 @@ class WorkspaceToolkit:
             built_in_tools = [
                 t for t in built_in_tools
                 if t["toolSpec"]["name"] not in OFFICE_CREATE_TOOLS
+            ]
+
+        if not self._trusted:
+            built_in_tools = [
+                t for t in built_in_tools
+                if t["toolSpec"]["name"] != "register_custom_tool"
             ]
 
         dynamic_specs, _ = self._load_dynamic_custom_tools()
@@ -1570,7 +1686,11 @@ class WorkspaceToolkit:
             summary_label = f"Map ({tool_input.get('mode', 'place')}): {tool_input.get('query', '')}"
             return res, summary_label, ""
 
-        # 4. Register custom tool (trusted workspaces only, strict naming & containment)
+        # 4. Run temporary self-contained Python 3 script (auto-cleaned, no repo clutter)
+        if name == "run_python_script":
+            return self._run_python_script(tool_input, root, live_cb, cancel_event)
+
+        # 5. Register custom tool (trusted workspaces only, strict naming & containment)
         if name == "register_custom_tool":
             if not self._trusted:
                 return (
@@ -1580,7 +1700,8 @@ class WorkspaceToolkit:
                             {
                                 "text": (
                                     "Workspace is untrusted. Mark the workspace as trusted before "
-                                    "creating or registering custom tools."
+                                    "creating or registering custom tools. For one-off tasks, use "
+                                    "'run_python_script' instead."
                                 )
                             }
                         ],
@@ -1676,7 +1797,7 @@ class WorkspaceToolkit:
                 str(script_path),
             )
 
-        # 5. List directory (bounded depth, no symlink following)
+        # 6. List directory (bounded depth, file sizes, no symlink following)
         if name == "list_directory":
             rel_dir = str(tool_input.get("relative_dir", ".")).strip() or "."
             max_depth = min(max(1, int(tool_input.get("max_depth", 3))), 6)
@@ -1710,7 +1831,15 @@ class WorkspaceToolkit:
                 for f in sorted(files):
                     if len(lines) >= 300:
                         break
-                    lines.append(f"{indent}  {f}")
+                    fpath = curr_path / f
+                    try:
+                        if fpath.is_symlink():
+                            size_tag = " (symlink)"
+                        else:
+                            size_tag = f" ({_format_file_size(fpath.stat().st_size)})"
+                    except OSError:
+                        size_tag = ""
+                    lines.append(f"{indent}  {f}{size_tag}")
                 if len(lines) >= 300:
                     break
 
@@ -1720,7 +1849,7 @@ class WorkspaceToolkit:
                 "",
             )
 
-        # 6. Office Document Creation (.xlsx, .pptx, .docx)
+        # 7. Office Document Creation (.xlsx, .pptx, .docx)
         if name in OFFICE_EXPECTED_EXTS:
             rel_path = str(tool_input.get("relative_path") or "").strip()
             if not rel_path:
@@ -1765,7 +1894,7 @@ class WorkspaceToolkit:
             except Exception as exc:
                 return {"status": "error", "content": [{"text": str(exc)}]}, f"Failed {rel_path}", ""
 
-        # 7. Office Document Reader (.xlsx, .pptx, .docx)
+        # 8. Office Document Reader (.xlsx, .pptx, .docx)
         if name == "read_office_document":
             rel_path = str(tool_input.get("relative_path") or "").strip()
             target = self.safe_resolve(rel_path)
@@ -1793,7 +1922,7 @@ class WorkspaceToolkit:
             except Exception as exc:
                 return {"status": "error", "content": [{"text": str(exc)}]}, f"Failed reading {rel_path}", ""
 
-        # 8. Read file (wrapped as untrusted data)
+        # 9. Read file (line-range support + explicit truncation notice + untrusted wrapping)
         if name == "read_file":
             rel_path = str(tool_input.get("relative_path", "")).strip()
             if not rel_path:
@@ -1809,14 +1938,133 @@ class WorkspaceToolkit:
                     f"Read {rel_path} (not found)",
                     "",
                 )
-            text = target.read_text(encoding="utf-8", errors="replace")[:30000]
+            try:
+                file_size = target.stat().st_size
+            except OSError as exc:
+                return (
+                    {"status": "error", "content": [{"text": f"Could not access {rel_path}: {exc}"}]},
+                    f"Read {rel_path} (error)",
+                    "",
+                )
+
+            raw_start = tool_input.get("start_line")
+            raw_end = tool_input.get("end_line")
+            has_range = raw_start is not None or raw_end is not None
+
+            if has_range:
+                if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                    return (
+                        {"status": "error", "content": [{"text": "'start_line' and 'end_line' must be integers."}]},
+                        f"Read {rel_path} (invalid range)",
+                        "",
+                    )
+                try:
+                    start_line = 1 if raw_start is None else int(raw_start)
+                    end_line = (start_line + 199) if raw_end is None else int(raw_end)
+                except (TypeError, ValueError):
+                    return (
+                        {"status": "error", "content": [{"text": "'start_line' and 'end_line' must be integers."}]},
+                        f"Read {rel_path} (invalid range)",
+                        "",
+                    )
+                if start_line < 1 or end_line < start_line:
+                    return (
+                        {"status": "error", "content": [{"text": "Invalid line range: require 1 <= start_line <= end_line."}]},
+                        f"Read {rel_path} (invalid range)",
+                        "",
+                    )
+                clamped = False
+                if (end_line - start_line + 1) > _MAX_SLICED_READ_LINES:
+                    end_line = start_line + _MAX_SLICED_READ_LINES - 1
+                    clamped = True
+
+                count_all = file_size <= _MAX_READ_FULL_SCAN_BYTES
+                slice_lines: list[str] = []
+                total_lines = 0
+                with target.open("r", encoding="utf-8", errors="replace") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        total_lines = lineno
+                        if start_line <= lineno <= end_line:
+                            slice_lines.append(line)
+                        elif lineno > end_line and not count_all:
+                            break
+
+                if total_lines == 0:
+                    return (
+                        {"status": "success", "content": [{"text": f"[Empty file: {rel_path} (0 lines)]"}]},
+                        f"Read {rel_path} (empty)",
+                        "",
+                    )
+                if start_line > total_lines and count_all:
+                    return (
+                        {
+                            "status": "error",
+                            "content": [{"text": f"start_line ({start_line}) exceeds file length ({total_lines} lines)."}],
+                        },
+                        f"Read {rel_path} (out of range)",
+                        "",
+                    )
+
+                actual_end = min(end_line, total_lines)
+                body = "".join(slice_lines)
+                extra_note = ""
+                if clamped:
+                    extra_note += f" | clamped to max {_MAX_SLICED_READ_LINES} lines"
+                if len(body) > _MAX_READ_FILE_CHARS:
+                    body = body[:_MAX_READ_FILE_CHARS]
+                    extra_note += f" | truncated at {_MAX_READ_FILE_CHARS:,} chars"
+                total_str = str(total_lines) if count_all else f"{total_lines}+"
+                header = (
+                    f"[Lines {start_line}-{actual_end} of {total_str} | "
+                    f"{_format_file_size(file_size)}{extra_note}]\n"
+                )
+                return (
+                    {"status": "success", "content": [{"text": header + _wrap_untrusted(rel_path, body)}]},
+                    f"Read {rel_path} (L{start_line}-{actual_end})",
+                    "",
+                )
+
+            if file_size > _MAX_READ_FULL_SCAN_BYTES:
+                with target.open("r", encoding="utf-8", errors="replace") as fh:
+                    snippet = fh.read(_MAX_READ_FILE_CHARS)
+                shown_lines = snippet.count("\n") + (1 if snippet else 0)
+                notice = (
+                    f"[TRUNCATED: {_format_file_size(file_size)} file exceeds full-read scan limit; "
+                    f"showing first {_MAX_READ_FILE_CHARS:,} chars (~{shown_lines} lines). "
+                    "Do NOT overwrite this file with write_file from a truncated read. "
+                    "Use start_line/end_line or run_python_script instead.]\n"
+                )
+                return (
+                    {"status": "success", "content": [{"text": notice + _wrap_untrusted(rel_path, snippet)}]},
+                    f"Read {rel_path} (truncated: {_format_file_size(file_size)})",
+                    "",
+                )
+
+            full_text = target.read_text(encoding="utf-8", errors="replace")
+            if len(full_text) > _MAX_READ_FILE_CHARS:
+                total_lines = full_text.count("\n") + (1 if full_text and not full_text.endswith("\n") else 0)
+                snippet = full_text[:_MAX_READ_FILE_CHARS]
+                shown_lines = snippet.count("\n") + 1
+                notice = (
+                    f"[TRUNCATED: showing chars 1-{_MAX_READ_FILE_CHARS:,} of {len(full_text):,} "
+                    f"(~lines 1-{shown_lines} of {total_lines}, {_format_file_size(file_size)}). "
+                    "Do NOT overwrite this file with write_file from a truncated read. "
+                    "Use start_line/end_line for targeted sections, patch_file for small edits, "
+                    "or run_python_script for bulk/programmatic transforms.]\n"
+                )
+                return (
+                    {"status": "success", "content": [{"text": notice + _wrap_untrusted(rel_path, snippet)}]},
+                    f"Read {rel_path} (truncated: ~L1-{shown_lines}/{total_lines})",
+                    "",
+                )
+
             return (
-                {"status": "success", "content": [{"text": _wrap_untrusted(rel_path, text)}]},
+                {"status": "success", "content": [{"text": _wrap_untrusted(rel_path, full_text)}]},
                 f"Read {rel_path}",
                 "",
             )
 
-        # 9. Search in files (literal by default; bounded regex opt-in)
+        # 10. Search in files (literal by default; bounded regex opt-in)
         if name == "search_in_files":
             query = str(tool_input.get("query", "")).strip()
             if not query:
@@ -1918,7 +2166,7 @@ class WorkspaceToolkit:
                 "",
             )
 
-        # 10. Write file (atomic write + protected-folder guard)
+        # 11. Write file (atomic write + protected-folder guard)
         if name == "write_file":
             rel_path = str(tool_input.get("relative_path", "")).strip()
             if not rel_path or "content" not in tool_input or not isinstance(tool_input["content"], str):
@@ -1957,7 +2205,7 @@ class WorkspaceToolkit:
                 str(target),
             )
 
-        # 11. Patch file (atomic write + protected-folder guard)
+        # 12. Patch file (atomic write + protected-folder guard)
         if name == "patch_file":
             rel_path = str(tool_input.get("relative_path", "")).strip()
             old_text = tool_input.get("old_text")
@@ -2009,7 +2257,7 @@ class WorkspaceToolkit:
                 str(target),
             )
 
-        # 12. Run terminal command (Streaming + Sanitized Env + Bounded Output)
+        # 13. Run terminal command (Streaming + Sanitized Env + Bounded Output)
         if name == "run_terminal_command":
             raw_cmd = str(tool_input.get("command", "")).strip()
             if not raw_cmd:
@@ -2051,6 +2299,113 @@ class WorkspaceToolkit:
             f"Unknown tool: {name}",
             "",
         )
+
+    # -----------------------------------------------------------------
+    # TEMPORARY ONE-OFF PYTHON SCRIPT RUNNER
+    # -----------------------------------------------------------------
+    def _run_python_script(
+        self,
+        tool_input: dict,
+        root: Path,
+        live_cb: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[dict, str, str]:
+        code = tool_input.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return (
+                {"status": "error", "content": [{"text": "Missing required string parameter 'code'."}]},
+                "Python script (missing code)",
+                "",
+            )
+        if len(code.encode("utf-8", errors="replace")) > _MAX_PYTHON_SCRIPT_BYTES:
+            return (
+                {
+                    "status": "error",
+                    "content": [{"text": f"Script exceeds maximum allowed size ({_MAX_PYTHON_SCRIPT_BYTES} bytes)."}],
+                },
+                "Python script (too large)",
+                "",
+            )
+
+        purpose = str(tool_input.get("purpose") or "Run temporary Python script").strip()[:120]
+        raw_args = tool_input.get("args") or []
+        if not isinstance(raw_args, list):
+            return (
+                {"status": "error", "content": [{"text": "'args' must be a list of strings when provided."}]},
+                "Python script (invalid args)",
+                "",
+            )
+        cli_args = [str(a)[:_MAX_PYTHON_ARG_LEN] for a in raw_args[:_MAX_PYTHON_SCRIPT_ARGS]]
+
+        raw_timeout = tool_input.get("timeout_seconds", 60)
+        if isinstance(raw_timeout, bool):
+            timeout = 60
+        else:
+            try:
+                timeout = min(max(5, int(raw_timeout)), 180)
+            except (TypeError, ValueError):
+                timeout = 60
+
+        py_exe = _resolve_python_interpreter()
+        if not py_exe:
+            return (
+                {
+                    "status": "error",
+                    "content": [
+                        {
+                            "text": (
+                                "Cannot run Python script in packaged mode: "
+                                "no standalone Python interpreter was found on PATH."
+                            )
+                        }
+                    ],
+                },
+                "Python script (no interpreter)",
+                "",
+            )
+
+        env = _build_sanitized_env()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["BODHI_WORKSPACE"] = str(root)
+
+        if live_cb:
+            live_cb(f"Python script: {purpose}")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="bodhi_py_") as tmp_dir:
+                script_path = Path(tmp_dir) / "task.py"
+                script_path.write_text(code, encoding="utf-8", newline="\n")
+                try:
+                    os.chmod(script_path, 0o600)
+                except OSError:
+                    pass
+
+                rc, combined_out = self._run_streaming_subprocess(
+                    cmd=[py_exe, "-u", str(script_path), *cli_args],
+                    cwd=root,
+                    shell=False,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                    live_cb=live_cb,
+                    env=env,
+                )
+
+            out = f"EXIT CODE: {rc}\nOUTPUT:\n{combined_out or '(no output)'}"
+            status = "success" if rc == 0 else "error"
+            return (
+                {"status": status, "content": [{"text": out[:15000]}]},
+                f"Python script (exit {rc}): {purpose[:55]}",
+                "",
+            )
+        except AgentCancelledError:
+            raise
+        except Exception as exc:
+            return (
+                {"status": "error", "content": [{"text": f"Python script failed: {exc}"}]},
+                f"Python script failed: {purpose[:50]}",
+                "",
+            )
 
     # -----------------------------------------------------------------
     # OPEN-SOURCE WEB SEARCH + SAFE TRAFILATURA EXTRACTION
@@ -2743,6 +3098,9 @@ class WorkspaceToolkit:
         payload_json = json.dumps(tool_input if isinstance(tool_input, dict) else {})
         env = _build_sanitized_env()
         env["BODHI_TOOL_INPUT"] = payload_json
+        env["BODHI_WORKSPACE"] = str(self.workspace.resolve())
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
 
         if runtime == "powershell":
             ps_exe = "powershell" if os.name == "nt" else "pwsh"
@@ -2750,18 +3108,20 @@ class WorkspaceToolkit:
         else:
             py_exe = _resolve_python_interpreter()
             if not py_exe:
-                return {
-                    "status": "error",
-                    "content": [
-                        {
-                            "text": (
-                                f"Cannot run Python custom tool '{name}' in packaged mode: "
-                                "no standalone Python interpreter was found on PATH."
-                            )
-                        }
-                    ],
-                }
-            cmd = [py_exe, str(script_path), payload_json]
+                return (
+                    {
+                        "status": "error",
+                        "content": [
+                            {
+                                "text": (
+                                    f"Cannot run Python custom tool '{name}' in packaged mode: "
+                                    "no standalone Python interpreter was found on PATH."
+                                )
+                            }
+                        ],
+                    }
+                )
+            cmd = [py_exe, "-u", str(script_path), payload_json]
 
         try:
             rc, combined_out = self._run_streaming_subprocess(
