@@ -1,0 +1,27 @@
+# Secrets, credentials & local user stores
+users_input.json
+users.dat
+users.salt
+*.dpapi
+.env
+.env.*
+.bodhi/attachments/
+
+# Build, installer & virtual environment artifacts
+.venv/
+.venv_build/
+venv/
+build/
+dist/
+*.spec
+*.wixpdb
+*.msi
+*.cer
+*.pfx
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
