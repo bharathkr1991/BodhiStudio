@@ -260,8 +260,8 @@ def _detect_approval_risks(tool_name: str, args_json: str) -> list[str]:
     if not isinstance(args, dict):
         args = {}
 
-    if tool_name == "run_terminal_command":
-        cmd = str(args.get("command", ""))
+    if tool_name in ("run_terminal_command", "run_powershell_script"):
+        cmd = str(args.get("command") or args.get("script") or "")
         for label, pat in _RISKY_CMD_PATTERNS:
             if pat.search(cmd):
                 risks.append(label)
@@ -322,6 +322,20 @@ def _format_approval_payload(tool_name: str, args_json: str) -> str:
             "",
             "--- Python Code ---",
             args["code"],
+        ]
+        return "\n".join(lines)
+
+    if tool_name == "run_powershell_script" and isinstance(args.get("script"), str):
+        purpose = str(args.get("purpose") or "(unspecified)")
+        cli_args = args.get("args")
+        timeout = args.get("timeout_seconds", 60)
+        lines = [
+            f"Purpose: {purpose}",
+            f"Args: {json.dumps(cli_args)}" if cli_args else "Args: (none)",
+            f"Timeout: {timeout}s",
+            "",
+            "--- PowerShell Script ---",
+            args["script"],
         ]
         return "\n".join(lines)
 

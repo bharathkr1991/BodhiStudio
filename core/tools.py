@@ -48,6 +48,7 @@ APPROVAL_REQUIRED_TOOLS = {
     "patch_file",
     "run_terminal_command",
     "run_python_script",
+    "run_powershell_script",
     "register_custom_tool",
     "web_search",
     "map_search",
@@ -78,6 +79,7 @@ BUILTIN_TOOL_NAMES = {
     "patch_file",
     "run_terminal_command",
     "run_python_script",
+    "run_powershell_script",
     "web_search",
     "map_search",
     "create_excel_workbook",
@@ -149,6 +151,22 @@ _MAX_SLICED_READ_LINES = 250
 _MAX_PYTHON_SCRIPT_BYTES = 200_000
 _MAX_PYTHON_SCRIPT_ARGS = 20
 _MAX_PYTHON_ARG_LEN = 2000
+
+_MAX_PS_SCRIPT_BYTES = 200_000
+_MAX_PS_SCRIPT_ARGS = 20
+_MAX_PS_ARG_LEN = 2000
+
+
+def _resolve_powershell_executable() -> str | None:
+    """Prefers PowerShell 7+ (pwsh) for cross-platform UTF-8 performance, falling back to powershell.exe."""
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        return pwsh
+    if os.name == "nt":
+        win_ps = shutil.which("powershell") or shutil.which("powershell.exe")
+        if win_ps:
+            return win_ps
+    return None
 
 # Simple static detectors for common catastrophic backtracking patterns
 _REDOS_PATTERNS = (
@@ -1032,6 +1050,50 @@ class WorkspaceToolkit:
             },
             {
                 "toolSpec": {
+                    "name": "run_powershell_script",
+                    "description": (
+                        "Execute a temporary self-contained PowerShell script (.ps1) inside the workspace root "
+                        "(no stray files left in the repo, strict UTF-8 output, requires user approval when "
+                        "Autopilot is off). PREFER this tool for object-pipeline automation, bulk/repetitive "
+                        "code patching across 4+ files (Get-ChildItem | Select-String | Get-Content -Raw | "
+                        "-replace | Set-Content), AST/regex transforms, JSON/CSV/XML crunching, git/build/system "
+                        "diagnostics, and repo-wide audits instead of reading and rewriting files through LLM "
+                        "context. Print only a concise summary (counts, updated files, skipped, errors)."
+                    ),
+                    "inputSchema": {
+                        "json": {
+                            "type": "object",
+                            "properties": {
+                                "purpose": {
+                                    "type": "string",
+                                    "description": "Short 1-line summary of what this PowerShell script does.",
+                                },
+                                "script": {
+                                    "type": "string",
+                                    "description": (
+                                        "Complete PowerShell script source. Runs with cwd=workspace root "
+                                        "(also in $env:BODHI_WORKSPACE) and JSON args in $env:BODHI_SCRIPT_ARGS "
+                                        "(pre-parsed into $BodhiArgs). Skip .git, __pycache__, .venv, venv, "
+                                        "node_modules, .bodhi, and keep edits idempotent."
+                                    ),
+                                },
+                                "args": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Optional arguments passed as JSON array in $env:BODHI_SCRIPT_ARGS.",
+                                },
+                                "timeout_seconds": {
+                                    "type": "integer",
+                                    "description": "Execution timeout in seconds (5-180, default 60).",
+                                },
+                            },
+                            "required": ["purpose", "script"],
+                        }
+                    },
+                }
+            },
+            {
+                "toolSpec": {
                     "name": "web_search",
                     "description": (
                         "Search the public web for up-to-date facts, documentation, news, or package versions."
@@ -1689,6 +1751,9 @@ class WorkspaceToolkit:
         # 4. Run temporary self-contained Python 3 script (auto-cleaned, no repo clutter)
         if name == "run_python_script":
             return self._run_python_script(tool_input, root, live_cb, cancel_event)
+        # 4b. Run temporary self-contained PowerShell script (auto-cleaned, no repo clutter)
+        if name == "run_powershell_script":
+            return self._run_powershell_script(tool_input, root, live_cb, cancel_event)
 
         # 5. Register custom tool (trusted workspaces only, strict naming & containment)
         if name == "register_custom_tool":
@@ -2406,7 +2471,121 @@ class WorkspaceToolkit:
                 f"Python script failed: {purpose[:50]}",
                 "",
             )
+    # -----------------------------------------------------------------
+    # TEMPORARY ONE-OFF POWERSHELL SCRIPT RUNNER
+    # -----------------------------------------------------------------
+    def _run_powershell_script(
+        self,
+        tool_input: dict,
+        root: Path,
+        live_cb: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[dict, str, str]:
+        script = tool_input.get("script")
+        if not isinstance(script, str) or not script.strip():
+            return (
+                {"status": "error", "content": [{"text": "Missing required string parameter 'script'."}]},
+                "PowerShell script (missing code)",
+                "",
+            )
+        if len(script.encode("utf-8", errors="replace")) > _MAX_PS_SCRIPT_BYTES:
+            return (
+                {
+                    "status": "error",
+                    "content": [{"text": f"Script exceeds maximum allowed size ({_MAX_PS_SCRIPT_BYTES} bytes)."}],
+                },
+                "PowerShell script (too large)",
+                "",
+            )
 
+        purpose = str(tool_input.get("purpose") or "Run temporary PowerShell script").strip()[:120]
+        raw_args = tool_input.get("args") or []
+        if not isinstance(raw_args, list):
+            return (
+                {"status": "error", "content": [{"text": "'args' must be a list of strings when provided."}]},
+                "PowerShell script (invalid args)",
+                "",
+            )
+        cli_args = [str(a)[:_MAX_PS_ARG_LEN] for a in raw_args[:_MAX_PS_SCRIPT_ARGS]]
+
+        raw_timeout = tool_input.get("timeout_seconds", 60)
+        if isinstance(raw_timeout, bool):
+            timeout = 60
+        else:
+            try:
+                timeout = min(max(5, int(raw_timeout)), 180)
+            except (TypeError, ValueError):
+                timeout = 60
+
+        ps_exe = _resolve_powershell_executable()
+        if not ps_exe:
+            return (
+                {
+                    "status": "error",
+                    "content": [{"text": "No PowerShell executable ('pwsh' or 'powershell.exe') found on PATH."}],
+                },
+                "PowerShell script (no interpreter)",
+                "",
+            )
+
+        env = _build_sanitized_env()
+        env["BODHI_WORKSPACE"] = str(root)
+        env["BODHI_SCRIPT_ARGS"] = json.dumps(cli_args)
+
+        preamble = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            "$OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            "$BodhiArgs = @()\n"
+            "if ($env:BODHI_SCRIPT_ARGS) { $BodhiArgs = ConvertFrom-Json $env:BODHI_SCRIPT_ARGS }\n"
+        )
+        full_script = preamble + "\n" + script
+
+        if live_cb:
+            live_cb(f"PowerShell: {purpose}")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="bodhi_ps_") as tmp_dir:
+                script_path = Path(tmp_dir) / "task.ps1"
+                script_path.write_text(full_script, encoding="utf-8-sig", newline="\n")
+                try:
+                    os.chmod(script_path, 0o600)
+                except OSError:
+                    pass
+
+                rc, combined_out = self._run_streaming_subprocess(
+                    cmd=[
+                        ps_exe,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(script_path),
+                    ],
+                    cwd=root,
+                    shell=False,
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                    live_cb=live_cb,
+                    env=env,
+                )
+
+            out = f"EXIT CODE: {rc}\nOUTPUT:\n{combined_out or '(no output)'}"
+            status = "success" if rc == 0 else "error"
+            return (
+                {"status": status, "content": [{"text": out[:15000]}]},
+                f"PowerShell (exit {rc}): {purpose[:55]}",
+                "",
+            )
+        except AgentCancelledError:
+            raise
+        except Exception as exc:
+            return (
+                {"status": "error", "content": [{"text": f"PowerShell script failed: {exc}"}]},
+                f"PowerShell failed: {purpose[:50]}",
+                "",
+            )
     # -----------------------------------------------------------------
     # OPEN-SOURCE WEB SEARCH + SAFE TRAFILATURA EXTRACTION
     # -----------------------------------------------------------------
